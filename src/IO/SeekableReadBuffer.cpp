@@ -1,3 +1,4 @@
+#include <Common/Exception.h>
 #include <IO/SeekableReadBuffer.h>
 
 #include <istream>
@@ -7,6 +8,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CANNOT_READ_FROM_ISTREAM;
+    extern const int NOT_IMPLEMENTED;
 }
 
 namespace
@@ -54,6 +56,21 @@ namespace
     };
 }
 
+size_t SeekableReadBuffer::getFileOffsetOfBufferEnd() const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method getFileOffsetOfBufferEnd() not implemented");
+}
+
+size_t SeekableReadBuffer::readBigAt(char * /*to*/, size_t /*n*/, size_t /*offset*/, const std::function<bool(size_t m)> & /*progress_callback*/) const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method readBigAt() not implemented");
+}
+
+VectorWithMemoryTracking<SeekableReadBuffer::CachedRegion> SeekableReadBuffer::readBigAtRetainCells(size_t /*n*/, size_t /*offset*/) const
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method readBigAtRetainCells() not implemented");
+}
+
 
 std::optional<off_t> SeekableReadBuffer::tryGetPosition()
 {
@@ -61,7 +78,7 @@ std::optional<off_t> SeekableReadBuffer::tryGetPosition()
     {
         return getPosition();
     }
-    catch (...)
+    catch (...) // Ok: tryGetPosition is a try-pattern
     {
         return std::nullopt;
     }
@@ -76,6 +93,42 @@ std::unique_ptr<SeekableReadBuffer> wrapSeekableReadBufferReference(SeekableRead
 std::unique_ptr<SeekableReadBuffer> wrapSeekableReadBufferPointer(SeekableReadBufferPtr ptr)
 {
     return std::make_unique<SeekableReadBufferWrapper<SeekableReadBufferPtr>>(*ptr, SeekableReadBufferPtr{ptr});
+}
+
+void copyFromReadBufferWithProgressCallback(ReadBuffer & in, char * to, size_t n, const std::function<bool(size_t)> & progress_callback, size_t * out_bytes_copied, bool * out_cancelled)
+{
+    const size_t chunk = DBMS_DEFAULT_BUFFER_SIZE;
+    if (out_cancelled)
+        *out_cancelled = false;
+
+    size_t copied = 0;
+    while (copied < n)
+    {
+        const size_t to_copy = std::min(chunk, n - copied);
+        /// `readBig` so that a buffer that can read into the memory of the caller - the body of
+        /// an HTTP response, for one - does that instead of copying through its own.
+        const size_t gcount = in.readBig(to + copied, to_copy);
+
+        copied += gcount;
+
+        bool cancelled = false;
+        if (gcount && progress_callback)
+            cancelled = progress_callback(copied);
+        *out_bytes_copied = copied;
+
+        /// A short read means the body ended; anything else throws from `read` itself.
+        if (gcount != to_copy)
+            break;
+
+        if (cancelled)
+        {
+            if (out_cancelled != nullptr)
+                *out_cancelled = true;
+            break;
+        }
+    }
+
+    *out_bytes_copied = copied;
 }
 
 void copyFromIStreamWithProgressCallback(std::istream & istr, char * to, size_t n, const std::function<bool(size_t)> & progress_callback, size_t * out_bytes_copied, bool * out_cancelled)

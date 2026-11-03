@@ -2,14 +2,16 @@
 #include <Backups/IBackup.h>
 #include <Backups/IBackupEntry.h>
 #include <Common/CurrentThread.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 #include <Common/ThreadPool.h>
 #include <Common/threadPoolCallbackRunner.h>
+#include <Common/ThreadPoolTaskTracker.h>
 #include <Interpreters/ProcessList.h>
 
-#include <base/hex.h>
+#include <atomic>
 
 
 namespace ProfileEvents
@@ -91,6 +93,7 @@ String BackupFileInfo::describe() const
     String result;
     result += fmt::format("file_name: {};\n", file_name);
     result += fmt::format("size: {};\n", size);
+    result += fmt::format("object_key: {};\n", object_key);
     result += fmt::format("checksum: {};\n", getHexUIntLowercase(checksum));
     result += fmt::format("base_size: {};\n", base_size);
     result += fmt::format("base_checksum: {};\n", getHexUIntLowercase(checksum));
@@ -125,6 +128,12 @@ BackupFileInfo buildFileInfoForBackupEntry(
     info.size = backup_entry->getSize();
     info.encrypted_by_disk = backup_entry->isEncryptedByDisk();
 
+    if (backup_entry->isFromRemoteFile())
+    {
+        info.object_key = backup_entry->getRemotePath();
+        return info;
+    }
+
     /// We don't set `info.data_file_name` and `info.data_file_index` in this function because they're set during backup coordination
     /// (see the class BackupCoordinationFileInfos).
 
@@ -153,7 +162,8 @@ BackupFileInfo buildFileInfoForBackupEntry(
             info.checksum = checksums.full_checksum;
 
             /// We have prefix of this file in backup with the same checksum.
-            /// In ClickHouse this can happen for StorageLog for example.
+            /// In ClickHouse this can happen for StorageLog for example,
+            /// or for .sql files that store DDL if only last part of the query was changed.
             if (checksums.prefix_checksum == base_backup_file_info->second)
             {
                 LOG_TRACE(log, "Found prefix of file {} in the base backup, will write rest of the file to current backup", adjusted_path);
@@ -175,8 +185,8 @@ BackupFileInfo buildFileInfoForBackupEntry(
             if (info.checksum == base_backup_file_info->second)
             {
                 LOG_TRACE(log, "Found whole file {} in base backup", adjusted_path);
-                assert(check_base == CheckBackupResult::HasFull);
-                assert(info.size == base_backup_file_info->first);
+                chassert(check_base == CheckBackupResult::HasFull);
+                chassert(info.size == base_backup_file_info->first);
 
                 info.base_size = base_backup_file_info->first;
                 info.base_checksum = base_backup_file_info->second;
@@ -220,37 +230,60 @@ BackupFileInfos buildFileInfosForBackupEntries(const BackupEntries & backup_entr
     BackupFileInfos infos;
     infos.resize(backup_entries.size());
 
+    /// A task per entry, so that a slow one holds up nothing, bounded so that millions of them do not keep a task
+    /// each: `TaskTracker::add` admits one while fewer than this are in flight, and rethrows the first failure.
+    const size_t max_tasks_inflight = 2 * std::max<size_t>(1, thread_pool.getMaxThreads());
+
+    LogSeriesLimiterPtr limited_log = std::make_shared<LogSeriesLimiter>(log, 1, 5);
+
+    /// The tracker rethrows the first failure, which stops the loop below from adding more tasks, but the tasks
+    /// already given to the pool still run. Calculating a checksum reads a whole file, so without this they go on
+    /// reading - up to `max_tasks_inflight` of them - after the backup has failed or been cancelled.
     std::atomic_bool failed = false;
 
-    ThreadPoolCallbackRunnerLocal<void> runner(thread_pool, "BackupWorker");
-    for (size_t i = 0; i != backup_entries.size(); ++i)
-    {
-        if (failed)
-            break;
+    /// Capturing by reference is fine: everything captured outlives the tracker, being created before it.
+    TaskTracker task_tracker(threadPoolCallbackRunnerUnsafe<void>(thread_pool, ThreadName::BACKUP_WORKER), max_tasks_inflight, limited_log);
 
-        runner([&infos, &backup_entries, &read_settings, &base_backup, &process_list_element, i, log, &failed]()
+    try
+    {
+        for (size_t i = 0; i != backup_entries.size(); ++i)
         {
-            if (failed)
-                return;
-            try
+            task_tracker.add([&infos, &backup_entries, &read_settings, &base_backup, &process_list_element, &failed, i, log,
+                              current_component = Coordination::getCurrentComponent()]
             {
+                if (failed)
+                    return;
+
+                auto component_guard = Coordination::setCurrentComponent(current_component);
+
                 const auto & name = backup_entries[i].first;
                 const auto & entry = backup_entries[i].second;
 
-                if (process_list_element)
-                    process_list_element->checkTimeLimit();
+                try
+                {
+                    if (process_list_element)
+                        process_list_element->checkTimeLimit();
 
-                infos[i] = buildFileInfoForBackupEntry(name, entry, base_backup, read_settings, log);
-            }
-            catch (...)
-            {
-                failed = true;
-                throw;
-            }
-        });
+                    infos[i] = buildFileInfoForBackupEntry(name, entry, base_backup, read_settings, log);
+                }
+                catch (...)
+                {
+                    /// Stop the other tasks, as `copyS3File` does.
+                    failed = true;
+                    throw;
+                }
+            });
+        }
+
+        task_tracker.waitAll();
     }
-
-    runner.waitForAllToFinishAndRethrowFirstError();
+    catch (...)
+    {
+        /// `~TaskTracker` asserts that no task is left before it waits, so a failed or cancelled backup has to
+        /// drain it here, as `copyS3File` does, or the assertion aborts a debug build while it unwinds.
+        task_tracker.safeWaitAll();
+        throw;
+    }
 
     return infos;
 }

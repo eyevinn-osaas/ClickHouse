@@ -1,10 +1,12 @@
 #include <QueryPipeline/RemoteInserter.h>
 
 #include <Client/Connection.h>
+#include <Client/SecondaryQuerySettings.h>
 #include <Common/logger_useful.h>
 
 #include <Common/NetException.h>
 #include <Common/CurrentThread.h>
+#include <Interpreters/ClientInfo.h>
 #include <Interpreters/InternalTextLogsQueue.h>
 #include <IO/ConnectionTimeouts.h>
 #include <Core/Settings.h>
@@ -26,18 +28,31 @@ namespace ErrorCodes
 
 RemoteInserter::RemoteInserter(
     Connection & connection_,
-    const ConnectionTimeouts & timeouts,
+    const ConnectionTimeouts & timeouts_,
     const String & query_,
     const Settings & settings_,
     const ClientInfo & client_info_)
-    : connection(connection_)
+    : insert_settings(settings_)
+    , client_info(client_info_)
+    , timeouts(timeouts_)
+    , connection(connection_)
     , query(query_)
     , server_revision(connection.getServerRevision(timeouts))
-{
-    ClientInfo modified_client_info = client_info_;
-    modified_client_info.query_kind = ClientInfo::QueryKind::SECONDARY_QUERY;
+{}
 
-    Settings settings = settings_;
+void RemoteInserter::initialize()
+{
+    ClientInfo modified_client_info = client_info;
+    modified_client_info.query_kind = ClientInfo::QueryKind::SECONDARY_QUERY;
+    /// Drop inherited current_roles: a write needs no role scoping.
+    modified_client_info.current_roles.reset();
+
+    Settings settings = insert_settings;
+
+    /// Demote the `compatibility`-derived values and force ClickHouse SQL, exactly as the `SELECT`
+    /// senders do. Runs before the overrides below, so they stay changed and are serialized.
+    prepareSecondaryQuerySettings(settings);
+
     /// With current protocol it is impossible to avoid deadlock in case of send_logs_level!=none.
     ///
     /// RemoteInserter send Data blocks/packets to the remote shard,
@@ -85,10 +100,16 @@ RemoteInserter::RemoteInserter(
             /// Server could attach ColumnsDescription in front of stream for column defaults. There's no need to pass it through cause
             /// client's already got this information for remote table. Ignore.
         }
+        else if (Protocol::Server::Progress == packet.type || Protocol::Server::ProfileEvents == packet.type)
+        {
+            /// A subquery executed while the remote server is still analysing the query reports progress and
+            /// profile events, so these can arrive before the header block. They are ignored.
+        }
         else
             throw NetException(
                 ErrorCodes::UNEXPECTED_PACKET_FROM_SERVER,
-                "Unexpected packet from server (expected Data or Exception, got {})",
+                "Unexpected packet from server (expected Data, Exception, Log, TableColumns, Progress "
+                "or ProfileEvents, got {})",
                 Protocol::Server::toString(packet.type));
     }
 }
@@ -134,9 +155,13 @@ void RemoteInserter::onFinish()
 
         if (Protocol::Server::EndOfStream == packet.type)
             break;
+
         if (Protocol::Server::Exception == packet.type)
             packet.exception->rethrow();
-        else if (Protocol::Server::Log == packet.type || Protocol::Server::TimezoneUpdate == packet.type)
+        else if (Protocol::Server::Log == packet.type ||
+            Protocol::Server::Progress == packet.type ||
+            Protocol::Server::ProfileEvents == packet.type ||
+            Protocol::Server::TimezoneUpdate == packet.type)
         {
             // Do nothing
         }

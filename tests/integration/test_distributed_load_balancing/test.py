@@ -152,6 +152,26 @@ def test_load_balancing_hostname_levenshtein_distance():
     assert unique_nodes == set(["n1"])
 
 
+def test_load_balancing_hostname_longest_common_prefix():
+    unique_nodes = set()
+    for _ in range(0, queries):
+        unique_nodes.add(
+            get_node(n1, settings={"load_balancing": "hostname_longest_common_prefix"})
+        )
+    assert len(unique_nodes) == 1, unique_nodes
+    assert unique_nodes == set(["n1"])
+
+
+def test_load_balancing_hostname_longest_common_suffix():
+    unique_nodes = set()
+    for _ in range(0, queries):
+        unique_nodes.add(
+            get_node(n1, settings={"load_balancing": "hostname_longest_common_suffix"})
+        )
+    assert len(unique_nodes) == 1, unique_nodes
+    assert unique_nodes == set(["n1"])
+
+
 def test_load_balancing_in_order():
     unique_nodes = set()
     for _ in range(0, queries):
@@ -210,28 +230,27 @@ def test_distributed_replica_max_ignored_errors():
 
     # initiate connection (if started only this test)
     n2.query("SELECT * FROM dist", settings=settings)
-    cluster.pause_container("n1")
 
-    # n1 paused -- skipping, and increment error_count for n1
-    # but the query succeeds, no need in query_and_get_error()
-    n2.query("SELECT * FROM dist", settings=settings)
-    # XXX: due to config reloading we need second time (sigh)
-    n2.query("SELECT * FROM dist", settings=settings)
-    # check error_count for n1
-    assert (
-        int(
-            n2.query(
-                """
-    SELECT errors_count FROM system.clusters
-    WHERE cluster = 'replicas_cluster' AND host_name = 'n1'
-    """,
-                settings=settings,
+    with cluster.pause_container("n1"):
+        # n1 paused -- skipping, and increment error_count for n1
+        # but the query succeeds, no need in query_and_get_error()
+        n2.query("SELECT * FROM dist", settings=settings)
+        # XXX: due to config reloading we need second time (sigh)
+        n2.query("SELECT * FROM dist", settings=settings)
+        # check error_count for n1
+        assert (
+            int(
+                n2.query(
+                    """
+        SELECT errors_count FROM system.clusters
+        WHERE cluster = 'replicas_cluster' AND host_name = 'n1'
+        """,
+                    settings=settings,
+                )
             )
+            == 1
         )
-        == 1
-    )
 
-    cluster.unpause_container("n1")
     # still n2
     assert get_node(n2, settings=settings) == "n2"
     # now n1

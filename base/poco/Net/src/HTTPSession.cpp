@@ -124,6 +124,18 @@ void HTTPSession::setTimeout(const Poco::Timespan& connectionTimeout, const Poco
 }
 
 
+void HTTPSession::setReceiveThrottler(const ThrottlerPtr& throttler)
+{
+	_receiveThrottler = throttler;
+	_socket.setReceiveThrottler(throttler);
+}
+
+void HTTPSession::setSendThrottler(const ThrottlerPtr& throttler)
+{
+	_sendThrottler = throttler;
+	_socket.setSendThrottler(throttler);
+}
+
 int HTTPSession::get()
 {
 	if (_pCurrent == _pEnd)
@@ -159,6 +171,37 @@ int HTTPSession::read(char* buffer, std::streamsize length)
 		return n;
 	}
 	else return receive(buffer, (int) length);
+}
+
+
+int HTTPSession::getCharRaw()
+{
+	return get();
+}
+
+
+int HTTPSession::readRaw(char* buffer, std::streamsize length)
+{
+	return read(buffer, length);
+}
+
+
+int HTTPSession::writeRaw(const char* buffer, std::streamsize length)
+{
+	return write(buffer, length);
+}
+
+
+void HTTPSession::writeAllRaw(const char* buffer, std::streamsize length)
+{
+	std::streamsize offset = 0;
+	while (offset < length)
+	{
+		int written = write(buffer + offset, length - offset);
+		if (written <= 0)
+			throw MessageException("Failed to write to the socket");
+		offset += written;
+	}
 }
 
 
@@ -227,6 +270,8 @@ void HTTPSession::connect(const SocketAddress& address)
 	_socket.connect(address, _connectionTimeout);
 	_socket.setReceiveTimeout(_receiveTimeout);
 	_socket.setSendTimeout(_sendTimeout);
+	_socket.setReceiveThrottler(_receiveThrottler);
+	_socket.setSendThrottler(_sendThrottler);
 	_socket.setNoDelay(true);
 	// There may be leftover data from a previous (failed) request in the buffer,
 	// so we clear it.
@@ -273,6 +318,8 @@ StreamSocket HTTPSession::detachSocket()
 void HTTPSession::attachSocket(const StreamSocket& socket)
 {
 	_socket = socket;
+	_socket.setReceiveThrottler(_receiveThrottler);
+	_socket.setSendThrottler(_sendThrottler);
 }
 
 

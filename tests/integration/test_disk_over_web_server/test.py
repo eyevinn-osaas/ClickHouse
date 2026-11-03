@@ -13,7 +13,6 @@ def cluster():
             "node1",
             main_configs=["configs/storage_conf.xml", "configs/no_async_load.xml"],
             with_nginx=True,
-            use_old_analyzer=True,
         )
         cluster.add_instance(
             "node2",
@@ -21,14 +20,12 @@ def cluster():
             with_nginx=True,
             stay_alive=True,
             with_zookeeper=True,
-            use_old_analyzer=True,
         )
         cluster.add_instance(
             "node3",
             main_configs=["configs/storage_conf_web.xml", "configs/no_async_load.xml"],
             with_nginx=True,
             with_zookeeper=True,
-            use_old_analyzer=True,
         )
 
         cluster.add_instance(
@@ -44,7 +41,6 @@ def cluster():
             "node5",
             main_configs=["configs/storage_conf.xml", "configs/no_async_load.xml"],
             with_nginx=True,
-            use_old_analyzer=True,
         )
 
         cluster.start()
@@ -178,7 +174,7 @@ def test_incorrect_usage(cluster):
     assert "Table is read-only" in result
 
     result = node2.query_and_get_error("OPTIMIZE TABLE test0 FINAL")
-    assert "Table is in readonly mode due to static storage" in result
+    assert "Table is in readonly mode" in result
 
     node2.query("DROP TABLE test0 SYNC")
 
@@ -203,7 +199,7 @@ def test_cache(cluster, node_name):
 
         result = node2.query(
             """
-            SYSTEM DROP FILESYSTEM CACHE;
+            SYSTEM CLEAR FILESYSTEM CACHE;
             SELECT count() FROM system.filesystem_cache;
         """
         )
@@ -327,6 +323,75 @@ def test_replicated_database(cluster):
 
     node1.query("DROP DATABASE rdb SYNC")
     node2.query("DROP DATABASE rdb SYNC")
+
+
+def test_page_cache(cluster):
+    node = cluster.instances["node2"]
+    global uuids
+    assert len(uuids) == 3
+    for i in range(3):
+        node.query(
+            """
+            CREATE TABLE test{} UUID '{}'
+            (id Int32) ENGINE = MergeTree() ORDER BY id
+            SETTINGS storage_policy = 'web';
+        """.format(
+                i, uuids[i]
+            )
+        )
+
+        result1 = node.query(
+            f"SELECT sum(cityHash64(*)) FROM test{i} SETTINGS use_page_cache_for_disks_without_file_cache=1 -- test cold cache"
+        )
+        result2 = node.query(
+            f"SELECT sum(cityHash64(*)) FROM test{i} SETTINGS use_page_cache_for_disks_without_file_cache=1 -- test warm cache"
+        )
+        result3 = node.query(
+            f"SELECT sum(cityHash64(*)) FROM test{i} SETTINGS use_page_cache_for_disks_without_file_cache=0 -- test no cache"
+        )
+
+        assert result1 == result3
+        assert result2 == result3
+
+        node.query("SYSTEM FLUSH LOGS")
+
+        def get_profile_events(query_name):
+            text = node.query(
+                f"SELECT ProfileEvents.keys, ProfileEvents.values FROM system.query_log ARRAY JOIN ProfileEvents WHERE query LIKE '% -- {query_name}' AND type = 'QueryFinish'"
+            )
+            res = {}
+            for line in text.split("\n"):
+                if line == "":
+                    continue
+                name, value = line.split("\t")
+                res[name] = int(value)
+            return res
+
+        ev1 = get_profile_events("test cold cache")
+        assert ev1.get("PageCacheMisses", 0) > 0
+        assert (
+            ev1.get("DiskConnectionsCreated", 0) + ev1.get("DiskConnectionsReused", 0)
+            > 0
+        )
+
+        ev2 = get_profile_events("test warm cache")
+        assert ev2.get("PageCacheHits", 0) > 0
+        assert ev2.get("PageCacheMisses", 0) == 0
+        assert (
+            ev2.get("DiskConnectionsCreated", 0) + ev2.get("DiskConnectionsReused", 0)
+            == 0
+        )
+
+        ev3 = get_profile_events("test no cache")
+        assert ev3.get("PageCacheHits", 0) == 0
+        assert ev3.get("PageCacheMisses", 0) == 0
+        assert (
+            ev3.get("DiskConnectionsCreated", 0) + ev3.get("DiskConnectionsReused", 0)
+            > 0
+        )
+
+        node.query("DROP TABLE test{} SYNC".format(i))
+        print(f"Ok {i}")
 
 
 def test_config_reload(cluster):
