@@ -1,4 +1,4 @@
-FROM clickhouse:24.12
+FROM clickhouse:26.10
 
 COPY ./osc-entrypoint.sh /osc-entrypoint.sh
 RUN chmod +x /osc-entrypoint.sh
